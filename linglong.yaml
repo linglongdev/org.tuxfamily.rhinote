@@ -1,0 +1,116 @@
+version: "1"
+
+package:
+  id: org.tuxfamily.rhinote
+  name: Rhinote
+  version: 0.7.4.1
+  kind: app
+  description: |
+    Rhinote is a small program that provides virtual sticky-notes. It's handy
+    for jotting down quick notes or holding copied text that you plan to paste
+    elsewhere later.
+
+command:
+  - /opt/apps/org.tuxfamily.rhinote/files/bin/rhinote
+
+base: org.deepin.base/23.1.0
+
+sources:
+  - kind: archive
+    url: https://share.cicd.getdeepin.org/ziggy-pool/linyaps-apps-packaging-CI/25M8.top500-init.stage-1.sysRepo/rhinote_0.7.4.orig.tar.gz
+    digest: 70acf2f90e6ef18b2688cc9639b8a65c06d8e9ed39cef4bcb4c2b4f21ca7820e
+  - kind: archive
+    url: https://share.cicd.getdeepin.org/ziggy-pool/linyaps-apps-packaging-CI/25M8.top500-init.stage-1.sysRepo/rhinote_0.7.4-6.debian.tar.xz
+    digest: 1f2c81315b6632a28b21e9839d6ff911b821784eab8393931ab1252d1a56fbeb
+
+build: |
+  set -e
+  set -x
+
+  # The base image (Deepin 23 / beige) ships a dead apt source (backup/rc2).
+  # Overwrite it with the live community stable repo and pull the Tk runtime +
+  # python3-tk so the app's tkinter dependency is actually present.
+  cat > /etc/apt/sources.list <<'APT'
+  deb [trusted=yes] https://ci.deepin.com/repo/deepin/deepin-community/stable beige main
+  APT
+  apt-get update -y >/dev/null 2>&1
+  DEBIAN_FRONTEND=noninteractive apt-get install -y python3-tk tcl8.6 tk8.6 enscript >/dev/null 2>&1
+
+  SRC=/project/linglong/sources/rhinote_0.7.4.orig.tar.gz/rhinote-0.7.4
+  DEB=/project/linglong/sources/rhinote_0.7.4-6.debian.tar.xz/debian
+
+  # apply the Debian patch series (Python 3 port + robustness fixes)
+  cd $SRC
+  for p in $(cat $DEB/patches/series); do
+    patch -p1 < $DEB/patches/$p
+  done
+
+  install -d $PREFIX/bin \
+             $PREFIX/share/applications \
+             $PREFIX/share/icons/hicolor/32x32/apps \
+             $PREFIX/share/icons/hicolor/48x48/apps
+  install -m 0755 rhinote.py $PREFIX/bin/rhinote.py
+  install -m 0644 $DEB/rhinote.desktop $PREFIX/share/applications/org.tuxfamily.rhinote.desktop
+  install -m 0644 icons/rhinote_32x32.png $PREFIX/share/icons/hicolor/32x32/apps/rhinote.png
+  install -m 0644 icons/rhinote_48x48.png $PREFIX/share/icons/hicolor/48x48/apps/rhinote.png
+
+  # bundle the tkinter module + _tkinter C extension for the base python3.11
+  install -d $PREFIX/lib/python3.11/lib-dynload
+  cp -a /usr/lib/python3.11/tkinter $PREFIX/lib/python3.11/tkinter
+  cp -a /usr/lib/python3.11/lib-dynload/_tkinter*.so $PREFIX/lib/python3.11/lib-dynload/
+
+  # bundle the Tcl/Tk shared libraries (and their symlinks)
+  install -d $PREFIX/lib/x86_64-linux-gnu
+  cp -a /usr/lib/x86_64-linux-gnu/libtcl8.6.so* $PREFIX/lib/x86_64-linux-gnu/
+  cp -a /usr/lib/x86_64-linux-gnu/libtk8.6.so* $PREFIX/lib/x86_64-linux-gnu/
+  # BLT is a hard dependency of the bundled _tkinter C extension
+  cp -a /usr/lib/libBLT*.so* $PREFIX/lib/x86_64-linux-gnu/
+
+
+  # Tcl/Tk must find their script library at runtime; buildext does not merge
+  # /usr/share, so mirror it manually.
+  install -d $PREFIX/share/tcltk
+  cp -a /usr/share/tcltk/tcl8.6 $PREFIX/share/tcltk/tcl8.6
+  cp -a /usr/share/tcltk/tk8.6 $PREFIX/share/tcltk/tk8.6
+
+  # enscript (used by rhinote for printing) binary + data
+  install -m 0755 /usr/bin/enscript $PREFIX/bin/enscript
+  cp -a /usr/share/enscript $PREFIX/share/enscript
+  # Resolve the full shared-library closure for every bundled ELF file and copy
+  # any libs missing from the base into our lib dir (skip the core libc family
+  # and already-present files). Loop until the closure is stable.
+  LIBSDIR=$PREFIX/lib/x86_64-linux-gnu
+  SKIP='libc\.so|libm\.so|libdl\.so|libpthread\.so|ld-linux|libgcc_s\.so|libstdc\+\+\.so'
+  for round in 1 2 3 4 5 6 7 8 9 10; do
+    changed=0
+    for f in $(find $PREFIX -type f -o -type l); do
+      for lib in $(ldd "$f" 2>/dev/null | awk '/=> \// {print $3} /not found/{print $1}'); do
+        case "$lib" in
+          /*) base=$(basename "$lib")
+              echo "$base" | grep -Eq "$SKIP" && continue
+              if [ ! -e "$LIBSDIR/$base" ] && [ -e "$lib" ]; then
+                cp -aL "$lib" "$LIBSDIR/$base"
+                changed=1
+                echo "bundled: $base"
+              fi ;;
+        esac
+      done
+    done
+    [ "$changed" = 0 ] && break
+  done
+
+  # launcher: make the bundled python/tk/enscript visible inside the sandbox
+  cat > $PREFIX/bin/rhinote <<'EOF'
+  #!/bin/bash
+  APP=/opt/apps/org.tuxfamily.rhinote/files
+  export PYTHONPATH="$APP/lib/python3.11:$APP/lib/python3.11/lib-dynload${PYTHONPATH:+:$PYTHONPATH}"
+  export LD_LIBRARY_PATH="$APP/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+  export TCL_LIBRARY="$APP/share/tcltk/tcl8.6"
+  export TK_LIBRARY="$APP/share/tcltk/tk8.6"
+  export PATH="$APP/bin:$PATH"
+  exec /usr/bin/python3 "$APP/bin/rhinote.py" "$@"
+  EOF
+  chmod 755 $PREFIX/bin/rhinote
+
+  echo "=== installed files ==="
+  find $PREFIX -maxdepth 6 \( -type f -o -type l \) | sort
